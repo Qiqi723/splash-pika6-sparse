@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Run Pika-6 in a fresh local server per clip, using the Dec 14 request and timing protocol."""
+import argparse
+import contextlib
+from pathlib import Path
+from datetime import datetime
+import os
+import sys
+import json
+import ctypes
+import subprocess
+import time
+import hashlib
+
+PROJECT = Path(__file__).resolve().parents[1]
+ROOT = PROJECT / "splash"
+sys.path.insert(0, str(ROOT))
+from install import launcher
+
+REFERENCE = json.loads((PROJECT / "experiments/2026-12-14-m4-480p/B.json").read_text())
+MODEL = REFERENCE["model"]
+SPARSE = REFERENCE["config"]
+SCENES = {
+    "dog": (REFERENCE["request"]["seed"], REFERENCE["request"]["prompt"]),
+    "crossing": ("401", "A medium wide shot of two people standing in a hallway: a woman in a "
+                 "bright red jacket on the left and a man in a dark blue coat on the right. "
+                 "They calmly walk past each other and swap sides while keeping their clothing consistent."),
+    "knocks": ("601", "Close-up of a hand knocking firmly on a solid wooden door three distinct "
+               "times with short pauses between knocks, quiet hallway ambiance."),
+}
+
+
+def now():
+    return datetime.now().astimezone().isoformat(timespec="milliseconds")
+
+def thermal_state():
+    lib=ctypes.CDLL("/System/Library/Frameworks/Foundation.framework/Foundation")
+    ptr=ctypes.c_void_p
+    for name in ("objc_getClass", "sel_registerName"):
+        method=getattr(lib,name)
+        method.restype=ptr
+        method.argtypes=[ctypes.c_char_p]
+    msg=ctypes.CFUNCTYPE(ptr,ptr,ptr)(("objc_msgSend",lib))
+    value=ctypes.CFUNCTYPE(ctypes.c_long,ptr,ptr)(("objc_msgSend",lib))
+    info=msg(lib.objc_getClass(b"NSProcessInfo"),lib.sel_registerName(b"processInfo"))
+    if not info:
+        return "unavailable"
+    state=value(info,lib.sel_registerName(b"thermalState"))
+    return ("nominal","fair","serious","critical")[state] if state in range(4) else "unknown"
+
+def sample():
+    batt = subprocess.check_output(["/usr/bin/pmset", "-g", "batt"], text=True).splitlines()[0]
+    # Optional telemetry may be restricted by the host. Keep the timing trace in that case.
+    swap = subprocess.run(["/usr/sbin/sysctl", "-n", "vm.swapusage"], text=True, capture_output=True)
+    return dict(at=now(), unix=time.time(), awake=time.monotonic(), thermal=thermal_state(),
+                source=batt, swap=swap.stdout.strip() if swap.returncode == 0 else None)
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f,"sha256").hexdigest()
+
+@contextlib.contextmanager
+def stderr_log(path):
+    # Capture stderr from child processes, restoring the console even on failure.
+    saved = os.dup(2)
+    try:
+        with path.open("x") as log:
+            sys.stderr.flush()
+            os.dup2(log.fileno(), 2)
+            yield
+    finally:
+        sys.stderr.flush()
+        os.dup2(saved, 2)
+        os.close(saved)
+
+
+def run_clip(label, output, weights, request):
+    os.environ.pop("SPLASH_VIDEO_PROFILE_OPS",None)
+    os.environ.pop("SPLASH_PIKA_SPARSE",None)
+    if label == "B":
+        os.environ["SPLASH_PIKA_SPARSE"]=SPARSE
+    elif label != "Dense":
+        raise ValueError("unknown label")
+    result=output / (label+".json")
+    movie=output / (label+".mp4")
+    if movie.exists() or result.exists():
+        raise FileExistsError(label)
+    print("Starting",label,now(),sample(),flush=True)
+    properties=dict(run=label,model=MODEL,request=request,
+                    config=os.getenv("SPLASH_PIKA_SPARSE","dense"),profile_ops=False,
+                    binary=digest(ROOT/"build/splash"),metallib=digest(ROOT/"build/splash.metallib"),
+                    model_json=digest(weights/"model.json"),encoder_bits=json.loads((weights/"encoder/config.json").read_bytes())["quantization"]["bits"])
+    with launcher._own_server(MODEL, weights, ()) as port, (output/(label+"-power.jsonl")).open("x") as trace:
+        properties["start"]=sample()
+        job=json.loads(launcher._call(port,"/v1/videos",json.dumps(request).encode(),"application/json",timeout=600))
+        url="/v1/videos/"+job["id"]
+        last_phase=None
+        next_sample=0
+        while True:
+            phase=(job["phase"],job["progress"])
+            if phase!=last_phase or time.monotonic()>=next_sample:
+                point=sample()
+                point.update(phase=job["phase"],progress=job["progress"])
+                print(json.dumps(point),file=trace,flush=True)
+                next_sample=time.monotonic()+25
+                if phase!=last_phase:
+                    print(point["at"],label,*phase, point["thermal"], flush=True)
+                last_phase=phase
+            if job["status"]=="completed":
+                break
+            if job["status"] in ("failed", "cancelled", "canceled"):
+                raise RuntimeError(job["error"])
+            time.sleep(1)
+            job=json.loads(launcher._call(port,url,timeout=60))
+        clip=launcher._call(port,url+"/content",timeout=120)
+        temporary=movie.with_suffix(".mp4.part")
+        temporary.write_bytes(clip)
+        temporary.rename(movie)
+        properties.update(finish=sample(),job=job,mp4_sha256=digest(movie))
+        result.write_text(json.dumps(properties,indent=2)+"\n")
+        print("Completed",label,properties["finish"],job["phases"],flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--weights", type=Path, default=ROOT / "install/models" / MODEL)
+    ap.add_argument("--size", choices=("832x480", "1344x768"), default="832x480")
+    ap.add_argument("--scene", choices=SCENES, default="dog")
+    ap.add_argument("--dry-run", action="store_true", help="Print requests without loading any model.")
+    ap.add_argument("modes", choices=("B", "Dense"), nargs="+")
+    args = ap.parse_args()
+    if len(set(args.modes)) != len(args.modes):
+        ap.error("Use a new output directory for each repetition.")
+    seed, prompt = SCENES[args.scene]
+    request = dict(REFERENCE["request"], size=args.size, seed=seed, prompt=prompt)
+    if args.dry_run:
+        print(json.dumps({"model": MODEL, "request": request,
+                          "modes": {k: SPARSE if k == "B" else "dense" for k in args.modes}},
+                         indent=2))
+        return
+    weights = args.weights.expanduser().resolve()
+    for item in (ROOT / ".venv/bin/python", ROOT / "build/splash", ROOT / "build/splash.metallib",
+                 weights / "model.json", weights / "encoder/config.json"):
+        if not item.is_file():
+            ap.error(f"Missing {item}. Follow the setup in README.md.")
+    bits = json.loads((weights / "encoder/config.json").read_bytes())["quantization"]["bits"]
+    expected = 4 if os.environ.get("SPLASH_H3_ENCODER") == "4bit" else 8
+    if bits != expected:
+        ap.error(f"Model uses {bits} bits but recipe expects {expected}. Check SPLASH_H3_ENCODER.")
+    output = args.out.expanduser().resolve()
+    if any((output / (mode + suffix)).exists() for mode in args.modes
+           for suffix in (".mp4", ".mp4.part", ".json", ".log", "-power.jsonl")):
+        ap.error("Output already exists. Choose a fresh directory.")
+    output.mkdir(parents=True, exist_ok=True)
+    for i, mode in enumerate(args.modes):
+        if i:
+            time.sleep(180)
+        with stderr_log(output / (mode + ".log")):
+            run_clip(mode, output, weights, request)
+
+
+if __name__ == "__main__":
+    main()
