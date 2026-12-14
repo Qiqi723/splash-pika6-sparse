@@ -1,0 +1,1246 @@
+"""Install supported upstream models: a target repository and the draft
+trained for its architecture, as an assembly (assembly.py).
+
+The Hub owns downloads and snapshots; this module inspects the target,
+selects its components and decides when to follow the Hub. The engine owns
+the model rules, which it applies to the configurations and a GGUF's headers
+before any weight download (check_model), and its source adapters own tensor
+validation and preparation. A target's family is the one the
+engine finds its configuration to describe (families.py), never its
+repository name. Every start follows the target's revision, then its
+draft's, with one Hub request each, and publishes a new commit's assembly
+atomically; the installed assembly starts when the Hub cannot answer or the
+new commit cannot be installed. local.py does the same from local files.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import tempfile
+from contextlib import suppress
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from . import assembly, families, gguf, hub, models, video
+
+# The tokenizer files an MLX target may supply, linked when present.
+TOKENIZER_FILES = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "chat_template.jinja",
+    "vocab.json",
+    "merges.txt",
+    "added_tokens.json",
+    "special_tokens_map.json",
+)
+# The name prefixes of a safetensors checkpoint's vision tower tensors: MLX's,
+# transformers' (as NVIDIA's Model Optimizer keeps them, and Inkling 2's
+# release its own), and transformers' Inkling 2 (as its MLX conversions keep
+# them).
+VISION_TOWER = ("vision_tower.", "model.visual.", "model.vision_tower.")
+# Where an MLX repository keeps its image processor's configuration: a file of
+# its own, or the image_processor object of processor_config.json, where newer
+# Transformers releases save it.
+PROCESSOR_FILES = ("preprocessor_config.json", "processor_config.json")
+# A DFlash2 release's BF16 embedding of its mask token, beside its weights,
+# which its draft reads in place of the target's token table row
+# (DraftCheckpoint.hpp kDraftMaskEmbedding; docs/models.md, Drafts).
+DRAFT_MASK_EMBEDDING = "mask_embedding.safetensors"
+# What a prepare did with the model, which `prepare --json-progress` reports
+# last for the app to word (models.main): published a new installation of it;
+# found the Hub to have nothing newer; could not check, the Hub not answering
+# for the target or its draft, or not asked (HF_HUB_OFFLINE, or a commit
+# revision, whose draft is not asked either); or could not install what moved
+# on and kept the installed one.
+UPDATED, UP_TO_DATE, UNREACHABLE, KEPT = "updated", "up_to_date", "unreachable", "kept"
+
+
+@dataclass(frozen=True)
+class Target:
+    """What the target repository supplies, known before any weight download."""
+
+    # The record's target_format: "mlx-affine" or "gguf".
+    format: str
+    # The record's vision_format: "none", "safetensors" or "gguf".
+    vision_format: str
+    # The configuration the engine reads, the assembly's config.json: the MLX
+    # repository's, or the one derived from the GGUF's metadata.
+    config: Path
+    # The directory of a GGUF's headers, which the engine plans the target
+    # from as it plans the GGUF at every start (check_model); None for MLX.
+    gguf_headers: Path | None
+    # The family the engine finds the configuration to describe.
+    family: families.ModelFamily
+    # Assembly path -> repository file, for every path a repository file
+    # serves (the layout in assembly.py). A GGUF's configuration and tokenizer
+    # are derived from it at installation instead.
+    files: dict[str, str]
+    # Why a text target serves no images: the refusal of its tower, for a
+    # family that serves text instead (ModelFamily.text_fallback).
+    vision_note: str | None = None
+
+
+def root_ggufs(files):
+    """The GGUF files at a repository's root, named *.gguf as the native
+    loader finds a target. Files in a subfolder count only as the parts of a
+    split GGUF in its VARIANT/ folder (split_gguf); others (MTP heads) never
+    do."""
+    return sorted(n for n in files if "/" not in n and n.endswith(".gguf"))
+
+
+def projector_named(name):
+    """Whether a root GGUF is named as a vision projector: mmproj-*.gguf, or
+    MODEL-mmproj-*.gguf as Prism ML names theirs."""
+    return "mmproj" in Path(name).stem.lower()
+
+
+SPLIT_NAME = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
+
+
+def model_of(name):
+    """The model a GGUF file holds, by which :VARIANT names a target: its
+    name without .gguf and, for a split GGUF's part, without
+    -0000K-of-0000N."""
+    match = SPLIT_NAME.search(name)
+    return name[: match.start()] if match else name.removesuffix(".gguf")
+
+
+def target_of(name):
+    """The target a GGUF file is one of, by which a repository root's files
+    group into targets, remote and local alike: its model (model_of), and
+    whether it is a split GGUF's part. A whole file is a target of its own,
+    apart from any split parts of its model, such as the file they merge
+    into."""
+    return model_of(name), SPLIT_NAME.search(name) is not None
+
+
+@dataclass(frozen=True)
+class GgufTarget:
+    """A GGUF target among a repository's files, which :VARIANT selects by
+    its name: one file or a split GGUF's parts at the root (root_targets), or
+    a split GGUF's parts in a folder of its own (folder_targets)."""
+
+    # Its model's name (model_of) at the root; its folder's name in a folder.
+    name: str
+    # Whether its files are a split GGUF's parts: a root target's named
+    # NAME-0000K-of-0000N (target_of), and a folder's always, as a folder
+    # holds a split GGUF's parts by convention.
+    split: bool
+    # Its files, in name order, which is a whole split GGUF's split order.
+    files: tuple[str, ...]
+
+    def __str__(self):
+        """How a list of targets names it: X, or X (split, N parts)."""
+        if not self.split:
+            return self.name
+        count = len(self.files)
+        return f"{self.name} (split, {count} part{'' if count == 1 else 's'})"
+
+
+def root_targets(files):
+    """The GGUF targets at a repository's root (target_of), in name order, a
+    whole file before the split GGUF of its name. Vision projectors are never
+    targets."""
+    targets = {}
+    for name in root_ggufs(files):
+        if not projector_named(name):
+            targets.setdefault(target_of(name), []).append(name)
+    return [
+        GgufTarget(model, split, tuple(names))
+        for (model, split), names in sorted(targets.items())
+    ]
+
+
+def folder_targets(files):
+    """The split GGUFs a repository keeps in folders named after their
+    variants, as repositories publish the files too large for one
+    (VARIANT/MODEL-VARIANT-00001-of-0000N.gguf ...): each folder's GGUF files
+    but vision projectors, in name order. :VARIANT names a folder whatever
+    its case, so folders whose names differ in case alone are one target,
+    named as the first is."""
+    targets = {}
+    for name in sorted(files):
+        folder, _, file = name.partition("/")
+        if (
+            file
+            and "/" not in file
+            and file.endswith(".gguf")
+            and not projector_named(file)
+        ):
+            targets.setdefault(folder.lower(), (folder, []))[1].append(name)
+    return [
+        GgufTarget(folder, True, tuple(names))
+        for folder, names in sorted(targets.values())
+    ]
+
+
+def target_files(target):
+    """The files of a root target (root_targets) as the native loader reads
+    them: its one file, or its split GGUF's parts, all present, in split
+    order."""
+    if not target.split:
+        return list(target.files)
+    return split_order(target.files, f"the split GGUF {target.name}")
+
+
+def select_gguf(files, variant):
+    """The target GGUF among a repository's targets, as the list of its files
+    in split order (target_files; split_gguf), and whether it was taken by
+    its -VARIANT ending from several targets, which the caller reports.
+    :VARIANT names, in this order: the root target (root_targets) whose name
+    is the model name all of them share, then -VARIANT (X-Q4_K_M for Q4_K_M,
+    not X-UD-Q4_K_M); the folder named VARIANT (split_gguf); the only root
+    target whose name ends in -VARIANT. A repository of one root name and no
+    folder names no variant apart from its model, so its one match needs no
+    report. Without :VARIANT, the root targets' only name. A name selects
+    its target by named_target. Anything else is an error listing every
+    target :VARIANT can select, root targets then folders."""
+    targets = root_targets(files)
+    names = sorted({target.name for target in targets})
+    if variant is None:
+        if target := named_target(targets, names):
+            return target_files(target), False
+        choice = "select a GGUF with OWNER/REPO:VARIANT"
+    else:
+        words = [name.split("-") for name in names]
+        shared = len(os.path.commonprefix(words))
+        exact = [
+            name
+            for name, own in zip(names, words, strict=True)
+            if "-".join(own[shared:]).lower() == variant.lower()
+        ]
+        if target := named_target(targets, exact):
+            return target_files(target), False
+        if split := split_gguf(files, variant):
+            return split, False
+        suffix = "-" + variant.lower()
+        ending = [name for name in names if name.lower().endswith(suffix)]
+        if target := named_target(targets, ending):
+            several = len(names) + len(selectable_folders(files)) > 1
+            return target_files(target), several
+        choice = "no single GGUF matches :" + variant
+    listed = ", ".join(map(str, targets + selectable_folders(files))) or "none"
+    raise models.ModelError(f"{choice} (GGUF targets: {listed})")
+
+
+def named_target(targets, names):
+    """The root target (root_targets) that names, distinct names of root
+    targets, select when they are one name: the name's whole file before the
+    split GGUF of that name, as both hold one model, a merge and its parts;
+    None for no name or several. :VARIANT selects by the names it matches,
+    and a repository or a local directory without one by all of its root
+    targets' names."""
+    if len(names) != 1:
+        return None
+    [name] = names
+    return min((t for t in targets if t.name == name), key=lambda t: t.split)
+
+
+def selectable_folders(files):
+    """The folder targets (folder_targets) :VARIANT selects (split_gguf):
+    those whose files are one whole split GGUF, not an incomplete one, nor a
+    folder of other GGUF files such as an MTP head."""
+    selectable = []
+    for target in folder_targets(files):
+        try:
+            split_gguf(files, target.name)
+        except models.ModelError:
+            continue
+        selectable.append(target)
+    return selectable
+
+
+def split_gguf(files, variant):
+    """The parts of the split GGUF a repository keeps in the folder :VARIANT
+    names (folder_targets), in split order; None when there is no such
+    folder. Every part from 1 to N must be present."""
+    for target in folder_targets(files):
+        if target.name.lower() == variant.lower():
+            return split_order(target.files, f"the split GGUF in {variant}/")
+    return None
+
+
+def split_order(names, split):
+    """names, the files of one split GGUF, in split order: the parts of one
+    name, each NAME-0000K-of-0000N.gguf, every part from 1 to N present once.
+    The engine holds a target's files to the same rule (findTargetGgufs).
+    split names the split GGUF in a refusal."""
+    matches = {name: SPLIT_NAME.search(name) for name in names}
+    for name, match in matches.items():
+        if not match:
+            raise models.ModelError(
+                f"{name} is not one part of {split} (NAME-0000K-of-0000N.gguf)"
+            )
+    if len(own := {model_of(Path(name).name) for name in names}) > 1:
+        raise models.ModelError(
+            f"{split} mixes the parts of several split GGUFs "
+            f"({', '.join(sorted(own))}); a split GGUF is the parts of one name, "
+            "NAME-0000K-of-0000N.gguf"
+        )
+    parts = {}
+    for name, match in matches.items():
+        number = int(match.group(1))
+        if number in parts:
+            raise models.ModelError(
+                f"{parts[number][1]} and {name} are both part {number} of {split}"
+            )
+        parts[number] = (int(match.group(2)), name)
+    counts = {count for count, _ in parts.values()}
+    if len(counts) != 1 or sorted(parts) != list(range(1, counts.pop() + 1)):
+        raise models.ModelError(f"{split} is incomplete: " + ", ".join(sorted(names)))
+    return [parts[number][1] for number in sorted(parts)]
+
+
+def select_vision(repo, family):
+    """The name and header of the GGUF repository's vision projector for
+    family's tower, chosen by content among its root GGUF files named
+    mmproj, whatever the publisher calls them: a projector Splash loads
+    (read_projector) of a weight type the family's tower takes, preferred in
+    its order (ModelFamily.projectors: BF16, F32, then F16 for Qwen's; Q8_0
+    last for Inkling's). Each header costs a few range requests."""
+    usable, found = {precision: [] for precision in family.projectors}, []
+    for name in filter(projector_named, root_ggufs(repo.files)):
+        try:
+            header, precision, kind = read_projector(repo, name)
+        except models.ModelError as error:
+            # A header Splash cannot read is no projector it loads.
+            found.append(f"{name} ({error})")
+            continue
+        found.append(f"{name} ({kind})")
+        if precision in usable:
+            usable[precision].append((name, header))
+    for precision, projectors in usable.items():
+        if len(projectors) == 1:
+            return projectors[0]
+        if projectors:
+            raise models.VisionError(
+                f"several {precision} vision projectors, "
+                + ", ".join(name for name, _ in projectors)
+                + ", describe no single tower"
+            )
+    raise models.VisionError(
+        f"the GGUF repository has no {either(family.projectors)} vision "
+        "projector (" + ("; ".join(found) or "no GGUF named mmproj") + ")"
+    )
+
+
+def either(names):
+    """names as a choice of them: A, B or C."""
+    *others, last = names
+    return f"{', '.join(others)} or {last}" if others else last
+
+
+def read_projector(repo, name):
+    """The header of the GGUF name in repo; the precision of a vision
+    projector Splash loads (a clip model of BF16, F32 or F16 weights, or of
+    Q8_0 matrices beside them), else None; and how a refusal describes it,
+    ARCHITECTURE: TYPES. The tower runs in BF16 and preparation rounds no
+    float weight: it converts F32 and F16 only where every value is exact,
+    as in an F16 projector made from a BF16 tower, where F16 rounds the
+    smallest BF16 weights onto its subnormal grid and what that keeps is
+    still a BF16. A Q8_0 value, which few BF16s hold, is the one it rounds,
+    for the towers whose family takes Q8_0 projectors
+    (ModelFamily.projectors)."""
+    with repo.open(name) as stream:
+        header = gguf.Metadata(stream, tensors=True)
+    architecture = header.values.get("general.architecture")
+    types = {
+        gguf.TENSOR_TYPES.get(kind, f"type {kind}") for kind in header.tensors.values()
+    }
+    precision = None
+    if architecture == "clip" and types and types <= {"BF16", "F32", "F16", "Q8_0"}:
+        precision = next(p for p in ("Q8_0", "F16", "BF16", "F32") if p in types)
+    return header, precision, f"{architecture}: {', '.join(sorted(types))}"
+
+
+def check_model(target_format, vision_format, config, *, gguf_headers=None, draft=None):
+    """The family the engine finds a model's configuration to describe, by
+    the rules it holds the model's assembly to at every start (its
+    model-check command): config, the target's configuration, with the
+    source formats the record names; gguf_headers, the directory of a GGUF
+    target's headers (gguf_target), each tensor of which it plans as it
+    loads it; and draft, its draft's config.json once chosen. A ModelError
+    gives the engine's reason when it refuses them."""
+    arguments = ["model-check", target_format, vision_format, str(config)]
+    if gguf_headers is not None:
+        arguments.append(str(gguf_headers))
+    if draft is not None:
+        arguments.append(str(draft))
+    name = json.loads(models.run_engine(arguments, "model check"))["family"]
+    if (family := families.named(name)) is None:
+        raise models.ModelError(f"no DFlash2 draft is known for the {name} family")
+    return family
+
+
+def inspect_target(repo, variant, language_only, scratch):
+    """What the target repository supplies, from metadata alone: a GGUF
+    header read by range requests, or an MLX config and shard index, and the
+    family the engine finds its configuration to describe. A :VARIANT names a
+    GGUF, and so does a repository without a safetensors checkpoint; a GGUF's
+    configuration and headers are written into scratch. The target's text
+    configuration is checked first, then its vision tower and the tower's
+    configuration, so a model Splash cannot serve is refused for that,
+    whatever its tower; a refusal of the tower alone names --language-only,
+    but for a family that serves text instead (with_text_fallback)."""
+
+    def inspect(text_only):
+        # Each inspection writes into a scratch directory of its own.
+        into = Path(tempfile.mkdtemp(dir=scratch))
+        if variant is not None or not any(
+            n.endswith(".safetensors") for n in repo.files
+        ):
+            return _gguf_target(repo, variant, text_only, into)
+        return mlx_target(repo, text_only)
+
+    try:
+        return with_text_fallback(inspect, language_only)
+    except models.VisionError as error:
+        raise models.VisionError(
+            f"{error}; use --language-only to serve text only"
+        ) from None
+
+
+def with_text_fallback(inspect, language_only):
+    """inspect(language_only)'s target, but where its tower is refused, for a
+    family that serves text instead (ModelFamily.text_fallback), its text
+    target, the refusal its vision_note; another family's refusal stands."""
+    try:
+        return inspect(language_only)
+    except models.VisionError as error:
+        if language_only:
+            raise
+        refusal = error
+    # Its text configuration passed before its tower was refused.
+    with contextlib.redirect_stdout(io.StringIO()):
+        text = inspect(True)
+    if not text.family.text_fallback:
+        raise refusal
+    return replace(text, vision_note=str(refusal))
+
+
+def check_vision(target, paths, scratch):
+    """Refuse target's tower, as a VisionError, where the engine cannot
+    prepare it from its files as every start does (the engine's
+    vision-check): quantized, of names it does not bind, or of a weight not
+    exactly a BF16, which headers do not show. An engine that cannot run the
+    check gives a ModelError instead. paths maps the target's file names to
+    their local files, linked into scratch as an installation links them."""
+    root = Path(tempfile.mkdtemp(dir=scratch))
+    for path, name in target.files.items():
+        if path.startswith("vision/"):
+            (root / path).parent.mkdir(exist_ok=True)
+            (root / path).symlink_to(paths[name])
+    arguments = [target.format, target.vision_format, str(target.config), str(root)]
+    try:
+        models.run_engine(["vision-check", *arguments], "vision check")
+    except models.EngineRefusal as error:
+        # The engine names the link it read: the refusal, which a record
+        # keeps (vision_unavailable), names the target's file.
+        refusal = str(error)
+        for path, name in target.files.items():
+            refusal = refusal.replace(str(root / path), name)
+        raise models.VisionError(f"its vision tower: {refusal}") from None
+
+
+def prepared_tower(target, paths, scratch, text):
+    """target once the engine prepared its tower from paths (check_vision);
+    where it refuses, for a family that serves text instead
+    (ModelFamily.text_fallback), text(), its text target, the refusal its
+    vision_note; another family's refusal stands."""
+    if target.vision_format == "none":
+        return target
+    try:
+        check_vision(target, paths, scratch)
+    except models.VisionError as refusal:
+        if not target.family.text_fallback:
+            raise
+        with contextlib.redirect_stdout(io.StringIO()):
+            return replace(text(), vision_note=str(refusal))
+    return target
+
+
+def _gguf_target(repo, variant, language_only, scratch):
+    names, by_ending = select_gguf(repo.files, variant)
+    name = names[0] if len(names) == 1 else f"{len(names)} split files {names[0]} ..."
+    if by_ending:
+        print(
+            f"No GGUF is named for :{variant} alone; using {name}, the only one "
+            f"whose name ends in -{variant}.",
+            flush=True,
+        )
+    target = gguf_target(
+        repo, names, scratch, projector=None if language_only else select_vision
+    )
+    print(f"Selected {name} from {repo.name}.", flush=True)
+    return target
+
+
+def gguf_target(repo, names, scratch, *, projector=None):
+    """The GGUF target whose files in repo are names, one or a split GGUF's
+    parts in split order, its configuration and headers written into
+    scratch. projector, for a model that serves images, gives the name and
+    header of its vision projector in repo for the family's tower
+    (select_vision): called once the text configuration passed, for a family
+    whose models have a vision tower; the others serve text only."""
+    # A split GGUF's parts lie side by side in target/, where the native
+    # loader finds them by their -0000K-of-0000N names, and their headers in
+    # scratch's target/, where the engine's model check finds them.
+    files = {"target/" + Path(part).name: part for part in names}
+    target = scratch / "target"
+    target.mkdir()
+    headers = []
+    for part in names:
+        with repo.open(part) as stream:
+            headers.append(gguf.Metadata(stream, tensors=True))
+        (target / Path(part).name).write_bytes(headers[-1].raw)
+    # The first part's metadata describes the model.
+    config = scratch / "config.json"
+    config.write_bytes(models.json_bytes(gguf.model_config(headers[0])))
+    gguf.require_quantized(headers)
+    family = check_model("gguf", "none", config, gguf_headers=target)
+    vision_format = "none"
+    if projector is not None and family.vision:
+        name, vision_header = projector(repo, family)
+        try:
+            _validate_processor(gguf.processor_config(vision_header), family)
+            vision_config = gguf.model_config(headers[0], vision_header)
+        except models.ModelError as error:
+            raise models.VisionError(f"vision projector {name}: {error}") from None
+        config.write_bytes(models.json_bytes(vision_config))
+        # The engine's refusal refuses the projector; an engine that cannot
+        # run the check fails the inspection, as check_vision's does.
+        try:
+            check_model("gguf", "gguf", config, gguf_headers=target)
+        except models.EngineRefusal as error:
+            raise models.VisionError(f"vision projector {name}: {error}") from None
+        files[assembly.GGUF_VISION] = name
+        vision_format = "gguf"
+    return Target("gguf", vision_format, config, target, family, files)
+
+
+def mlx_target(repo, language_only):
+    """The MLX target in repo, which serves images unless language_only or
+    its family has no vision tower (family.vision), as _gguf_target's."""
+    required = {"config.json", "tokenizer.json", "tokenizer_config.json"}
+    missing = sorted(required - repo.files)
+    processor = any(n in repo.files for n in PROCESSOR_FILES)
+
+    def refuse(refusal, missing):
+        raise refusal(
+            f"target repository {repo.name} is missing: {', '.join(missing)}. "
+            "Configuration, tokenizer and processor must come from the target "
+            "repository"
+        )
+
+    if missing:
+        # Before the family is known, a processor is asked for unless text only.
+        if not (language_only or processor):
+            missing.append(" or ".join(PROCESSOR_FILES))
+        refuse(models.ModelError, missing)
+    config = repo.file("config.json")
+    family = check_model("mlx-affine", "none", config)
+    # Serving text only drops the processor requirement and no other; so does
+    # a family without a vision tower, which serves text only.
+    vision = not language_only and family.vision
+    if vision and not processor and not family.image_format.defaulted:
+        # A checkpoint that lacks only the processor can serve text.
+        refuse(models.VisionError, [" or ".join(PROCESSOR_FILES)])
+    files = {path: "config.json" for path in ("config.json", "tokenizer/config.json")}
+    files |= {"tokenizer/" + n: n for n in TOKENIZER_FILES if n in repo.files}
+    # The target's shards: those holding a tensor other than the tower's. A
+    # tower in a shard of its own is not the target's (an OptiQ checkpoint
+    # keeps it in a subdirectory).
+    files |= {"target/" + n: n for n in _weight_files(repo, exclude=VISION_TOWER)}
+    vision_format = "none"
+    if vision:
+        # The text passed, so a refusal of the tower's processor, shards or
+        # configuration refuses the vision alone.
+        try:
+            _validate_processor(_image_processor(repo, family), family)
+            shards = _weight_files(repo, VISION_TOWER)
+        except models.ModelError as error:
+            raise models.VisionError(str(error)) from None
+        if not shards:
+            raise models.VisionError(f"{repo.name} has no vision tower")
+        vision_format = "safetensors"
+        try:
+            check_model("mlx-affine", vision_format, config)
+        except models.EngineRefusal as error:
+            raise models.VisionError(str(error)) from None
+        files |= {"vision/" + n: n for n in shards}
+    return Target("mlx-affine", vision_format, config, None, family, files)
+
+
+def _image_processor(repo, family):
+    """An MLX target's image processor configuration, from the first of
+    PROCESSOR_FILES the repository has, or its processor class's defaults
+    where the family's has no other (ImageFormat.defaulted)."""
+    if not any(name in repo.files for name in PROCESSOR_FILES):
+        return {}
+    if "preprocessor_config.json" in repo.files:
+        return models.read_json(repo.file("preprocessor_config.json"))
+    config = models.read_json(repo.file("processor_config.json")).get("image_processor")
+    if config is None and family.image_format.defaulted:
+        return {}
+    if not isinstance(config, dict):
+        raise models.VisionError(
+            f"{repo.name}'s processor_config.json has no image_processor"
+        )
+    return config
+
+
+def _weight_files(repo, prefix="", exclude=None):
+    """The checkpoint's shards holding a tensor whose name starts with prefix,
+    and not with exclude (each a string or a tuple of them). exclude filters
+    an index's shards; a single model.safetensors is always the checkpoint's."""
+    if "model.safetensors.index.json" in repo.files:
+        index = models.read_json(repo.file("model.safetensors.index.json"))
+        weights = index.get("weight_map")
+        if not isinstance(weights, dict) or not weights:
+            raise models.ModelError("invalid safetensors shard index")
+        if not all(isinstance(name, str) for name in weights.values()):
+            raise models.ModelError("invalid safetensors shard filename")
+        names = {
+            file
+            for tensor, file in weights.items()
+            if tensor.startswith(prefix)
+            and not (exclude and tensor.startswith(exclude))
+        }
+    elif "model.safetensors" in repo.files:
+        # One file: its header is read only to look for prefix.
+        holds = not prefix or any(
+            tensor.startswith(prefix)
+            for tensor in _safetensors_tensors(repo, "model.safetensors")
+        )
+        names = {"model.safetensors"} if holds else set()
+    else:
+        raise models.ModelError("model has no safetensors checkpoint")
+    if unusable := sorted(
+        name
+        for name in names
+        if name not in repo.files or "/" in name or not name.endswith(".safetensors")
+    ):
+        raise models.ModelError(
+            "checkpoint has missing or unsupported shards: " + ", ".join(unusable)
+        )
+    return names
+
+
+def _safetensors_tensors(repo, name):
+    """The tensor names in a safetensors file's header: its length (8 bytes,
+    little-endian), then a JSON object, read on demand, without a download."""
+    with repo.open(name) as stream:
+        size = int.from_bytes(stream.read(8), "little")
+        # The native checkpoint reader's bound on one header, the safetensors
+        # format's own.
+        if not 2 <= size <= 100_000_000:
+            raise models.ModelError(f"invalid safetensors header in {name}")
+        try:
+            header = json.loads(stream.read(size))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise models.ModelError(f"invalid safetensors header in {name}") from error
+    if not isinstance(header, dict):
+        raise models.ModelError(f"invalid safetensors header in {name}")
+    return set(header) - {"__metadata__"}
+
+
+def _validate_processor(config, family):
+    """Splash prepares images one way for each family's tower
+    (server/images.py, ModelFamily.image_format): patches of its side (Qwen's
+    16 pixels in two temporal slices, Inkling's 20 in one), merged 2x2 and
+    normalized to [-1, 1]. A processor configuration asking for another is
+    rejected before any download; it is not installed, since nothing reads
+    it. Inkling's processor (transformers' Inkling2ImageProcessor) states a
+    token's side instead, its patches' merged 2x2, and a value it leaves out
+    is its class's default, which a checkpoint without one keeps throughout
+    (ImageFormat.defaulted)."""
+    if family.image_format.name == "inkling":
+        # Its class's values, and a GGUF projector's patch and merge (as
+        # gguf.processor_config states them); a value left out is the
+        # default, and temporal_patch_size, which the class ignores, any.
+        token = 2 * family.image_format.patch
+        expected = {
+            "size": {"height": token, "width": token},
+            "patch_size": family.image_format.patch,
+            "merge_size": 2,
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_std": [0.5, 0.5, 0.5],
+            "rescale_factor": 1 / 255,
+            "do_rescale": True,
+            "do_normalize": True,
+            "do_convert_rgb": True,
+        }
+        if any(config.get(key, value) != value for key, value in expected.items()):
+            raise models.ModelError("unsupported vision preprocessing configuration")
+        return
+    expected = {
+        "patch_size": family.image_format.patch,
+        "merge_size": 2,
+        "image_mean": [0.5, 0.5, 0.5],
+        "image_std": [0.5, 0.5, 0.5],
+    }
+    if family.image_format.name == "qwen":
+        expected["temporal_patch_size"] = 2
+    elif "temporal_patch_size" in config:
+        raise models.ModelError("unsupported vision preprocessing configuration")
+    if any(config.get(key) != value for key, value in expected.items()):
+        raise models.ModelError("unsupported vision preprocessing configuration")
+
+
+def prepare(selection):
+    """Start selection's model, installing what it needs: the installed
+    assembly of the resolved commits, or a new commit installed and published
+    atomically, or the verified installation when the Hub cannot answer or the
+    new commit cannot be installed; and return what it did (UPDATED and the
+    other outcomes). A Splash package is refused (models.refuse_package)."""
+    kind = models.installation_kind(selection.link)
+    if kind == models.PACKAGE:
+        models.refuse_package(
+            selection.model,
+            models.read_json(selection.link / "manifest.json"),
+            selection.link,
+        )
+    installed = None
+    if kind == models.ASSEMBLY:
+        try:
+            installed = assembly.verify(selection.link)
+        except (models.ModelError, OSError) as error:
+            print(f"Reinstalling {selection.model}: {error}", flush=True)
+    installed_commit = installed and installed["sources"]["target"]["revision"]
+    target = hub.Repository.resolve(
+        selection.repo_id,
+        selection.revision,
+        installation=selection.link,
+        installed=installed_commit,
+    )
+    if installed is None and "manifest.json" in target.files:
+        with hub.as_model_errors(f"cannot install {selection.model}"):
+            manifest = models.read_json(target.file("manifest.json"))
+        models.refuse_package(selection.model, manifest)
+    if (
+        video.is_source(target.files)
+        or (installed or {}).get("target_format") == families.H3.target_format
+    ):
+        return video.prepare(selection, target, installed)
+    if installed is not None and target.revision == installed_commit:
+        return _start_installed(selection, target, installed)
+    return _install_commit(selection, target, installed)
+
+
+def remove(selection):
+    """Remove selection's installation, and what of its sources nothing else
+    uses, and return the bytes freed in the Hub cache: its selection link,
+    then its pins, and its assembly, which nothing links or holds any more,
+    with the files of its Hub snapshots no remaining installation links
+    (assembly.collect_garbage). The model alone takes every selection of it
+    (_selections_of). An installation a server holds is refused: it is
+    stopped first. Once a link is gone the model is removed, and what follows
+    only frees space: a failure is a warning, and the rest goes on."""
+    root = selection.models_root
+    with models.installation_lock(root):
+        if models.installation_kind(selection.link) != models.ASSEMBLY:
+            raise models.ModelError(f"{selection.model} is not installed in {root}")
+        links = _selections_of(selection)
+        if any(assembly.is_held(link.resolve()) for link in links):
+            raise models.ModelError(
+                f"{selection.model} is being served: stop it, then remove it"
+            )
+        for link in links:
+            # A record that cannot be read names no pins: its snapshots then
+            # keep their files, as another models root's do.
+            record = assembly.recorded(link)
+            link.unlink()
+            for path, _ in assembly.pins(record) if record else ():
+                with models.freeing():
+                    ref = hub.pinned(path, link)
+                    ref.unlink(missing_ok=True)
+                    with suppress(OSError):
+                        ref.parent.rmdir()
+        return assembly.collect_garbage(root)
+
+
+def _selections_of(selection):
+    """The selection links removing selection takes: its own, and for the
+    model alone, named without source options, every selection of that model.
+    A start with Text only or a draft of its own has a link no list shows,
+    whose files nothing could delete once the model's row is gone. Its own
+    comes last, so that a removal cut short can be asked for again."""
+    links = []
+    if not (selection.revision or selection.language_only or selection.draft_model):
+        links = [
+            link
+            for link in models.selection_links(selection.models_root)
+            if link != selection.link
+            and (record := assembly.recorded(link))
+            and record["model"] == selection.model
+        ]
+    return [*links, selection.link]
+
+
+def _start_installed(selection, target, installed):
+    """Start the verified installation of the target's commit, assembled again
+    first when its draft moved or this release changes it (_changes). The
+    draft's repository is asked only when the Hub answered for the target, so
+    a commit revision holds its draft too. Assembling it again reads the Hub
+    cache alone: the snapshots the installation links (assembly.source). One
+    that lacks its family's tower asks the Hub for its commit's listing, and
+    downloads the tower it names (_lacks_tower)."""
+    if target.unreachable_reason:
+        print(
+            f"Could not reach the Hub ({target.unreachable_reason}); "
+            f"using the installed {selection.repo_id}@{target.revision[:12]}.",
+            flush=True,
+        )
+    family = families.named(installed["family"])
+    draft = family and _resolve_draft(family, selection, installed, target)
+    if draft and draft.unreachable_reason:
+        print(
+            f"Could not reach the Hub ({draft.unreachable_reason}); "
+            f"using the installed draft {_at(draft)}.",
+            flush=True,
+        )
+    answered = _answered(target) and not (draft and draft.unreachable_reason)
+    changes = _changes(installed, family, draft)
+    # An installation that lacks the tower its family serves (_lacks_tower)
+    # takes it in once the Hub answers for its commit: the Hub's listing names
+    # a GGUF's projector, which downloads, where the snapshots the
+    # installation links hold none. Until then, and for a repository whose
+    # tower Splash cannot serve, it serves text only.
+    tower = _lacks_tower(selection, installed)
+    if tower:
+        # The Hub's listing of the commit, which a commit revision resolves
+        # without: one request, which a listing without a tower Splash serves
+        # is not asked again for (vision_unavailable).
+        listed = target
+        if not _answered(listed) and not target.unreachable_reason:
+            with suppress(models.ModelError, OSError):
+                listed = hub.Repository.resolve(selection.repo_id, target.revision)
+        if _answered(listed) and listed.paths is None:
+            print(
+                f"Updating {selection.model}: its family serves images now.",
+                flush=True,
+            )
+            try:
+                _install(selection, listed, installed, draft)
+                return UPDATED if answered else UNREACHABLE
+            except (models.ModelError, OSError) as error:
+                # A projector that cannot download, say: it serves text, and
+                # what else changed is assembled from the snapshots it links.
+                # The update it was started for did not happen: kept.
+                models.warn(
+                    f"{selection.model} serves text only for now; cannot take in "
+                    f"its vision tower: {error}"
+                )
+                _start_as_installed(selection, installed, draft, changes, answered)
+                return KEPT
+    return _start_as_installed(selection, installed, draft, changes, answered)
+
+
+def _start_as_installed(selection, installed, draft, changes, answered):
+    """Start installed serving what it serves, assembled again first for
+    changes (_changes) or where it no longer verifies, and return what that
+    did."""
+    if changes:
+        print(f"Updating {selection.model}: {'; '.join(changes)}.", flush=True)
+        if not _keeping_installation(
+            selection,
+            installed,
+            f"update it ({'; '.join(changes)})",
+            lambda: _reassemble(selection, installed, draft),
+        ):
+            return KEPT
+        return UPDATED if answered else UNREACHABLE
+    if (replaced := _retain_installed(selection)) is None:
+        print(
+            f"Splash model {selection.model} is already installed in {selection.link}",
+            flush=True,
+        )
+        return UP_TO_DATE if answered else UNREACHABLE
+    # A concurrent installation replaced or damaged the assembly after it was
+    # verified: no verified installation is left to keep.
+    print(f"Reinstalling {selection.model}: {replaced}", flush=True)
+    _reassemble(selection, installed, draft)
+    return UPDATED if answered else UNREACHABLE
+
+
+def _reassemble(selection, installed, draft):
+    """Assemble installed again from the snapshots it links (assembly.source),
+    to serve what it serves: one that serves text only stays so, whatever its
+    snapshots hold, its record keeping what the Hub's listing said of its
+    tower (assembly_record), and it replaces no assembly of its commit that
+    another start gave its tower since (publish)."""
+    text_only = installed["vision_format"] == "none"
+    _install(
+        selection,
+        assembly.source(installed, "target"),
+        installed,
+        draft,
+        language_only=text_only,
+        keep_tower=text_only,
+    )
+
+
+def _lacks_tower(selection, installed):
+    """Whether installed, a verified assembly of selection, serves text only
+    though its family serves images and the selection asks for them, and the
+    Hub's listing of its commit was not found without a tower Splash serves
+    (vision_unavailable): one assembled while its family served text only
+    (Inkling-2-Mini's before 1.7.3), or from the Hub cache."""
+    family = families.named(installed["family"])
+    return bool(
+        family
+        and family.vision
+        and not selection.language_only
+        and installed["vision_format"] == "none"
+        and "vision_unavailable" not in installed
+    )
+
+
+def _install_commit(selection, target, installed):
+    """Install a commit of the target this selection has not installed; a
+    verified installation of another commit is kept if that fails."""
+    if target.unreachable_reason:
+        print(
+            f"Could not reach the Hub ({target.unreachable_reason}); installing "
+            f"{selection.repo_id}@{target.revision[:12]} from the Hub cache.",
+            flush=True,
+        )
+    elif installed is not None:
+        print(
+            f"{selection.repo_id} moved from "
+            f"{installed['sources']['target']['revision'][:12]} "
+            f"to {target.revision[:12]}.",
+            flush=True,
+        )
+    if installed is None:
+        _install(selection, target, None)
+    elif not _keeping_installation(
+        selection,
+        installed,
+        f"install {selection.repo_id}@{target.revision}",
+        lambda: _install(selection, target, installed),
+    ):
+        return KEPT
+    return UPDATED if _answered(target) else UNREACHABLE
+
+
+def _keeping_installation(selection, installed, attempt, install):
+    """Run install(), and return whether it succeeded; if it fails, start
+    the verified installation instead, with a warning naming the attempt
+    that failed."""
+    try:
+        install()
+    except (models.ModelError, OSError) as error:
+        commit = installed["sources"]["target"]["revision"]
+        models.warn(
+            f"keeping the installed {selection.repo_id}@{commit[:12]}; "
+            f"cannot {attempt}: {error}"
+        )
+        if _retain_installed(selection) is not None:
+            raise
+        return False
+    return True
+
+
+def _retain_installed(selection):
+    """Verify the installation again under the installation lock, where a
+    concurrent installation may have replaced it since it was read, and
+    repair its pins. None when it verifies, else why it does not."""
+    with models.installation_lock(selection.models_root):
+        try:
+            installed = assembly.verify(selection.link)
+        except (models.ModelError, OSError) as error:
+            return error
+        hub.repair_pins(selection.link, assembly.pins(installed))
+    return None
+
+
+def _install(
+    selection, repo, installed, draft=None, *, language_only=None, keep_tower=False
+):
+    """Assemble repo's target and its draft, and publish the assembly at the
+    selection link. draft is the draft's repository as this start resolved
+    it, or None to resolve it here, asking the Hub only when it answered for
+    repo. language_only, when given, takes the selection's place, and
+    keep_tower publishes nothing over an assembly another start gave its
+    tower since (_reassemble, publish)."""
+    # Every Hub request (header reads, downloads) happens here.
+    with (
+        hub.as_model_errors(f"cannot install {selection.model}"),
+        tempfile.TemporaryDirectory(prefix="splash-target-") as scratch,
+    ):
+        if language_only is None:
+            language_only = selection.language_only
+        target = inspect_target(repo, selection.variant, language_only, Path(scratch))
+        if draft is None:
+            draft = _resolve_draft(target.family, selection, installed, repo)
+        # The target's files download after the draft's, which makes room for
+        # both first. A file the assembly links at two paths, such as a shard
+        # holding the tower and text tensors, downloads once.
+        names = set(target.files.values())
+        following = sum(size for size, _ in repo.missing(names))
+        draft, files = _draft(target, installed, draft, following)
+        vision = "disabled" if target.vision_format == "none" else "enabled"
+        if target.vision_note:
+            vision += f" ({target.vision_note})"
+        print(
+            f"Installing {selection.model} as {target.family.name} ({target.format}); "
+            f"draft {draft.name}; vision {vision}.",
+            flush=True,
+        )
+        downloaded = repo.download(names)
+        try:
+            checked = prepared_tower(
+                target,
+                downloaded,
+                Path(scratch),
+                lambda: inspect_target(repo, selection.variant, True, Path(scratch)),
+            )
+        except models.VisionError as error:
+            raise models.VisionError(
+                f"{error}; use --language-only to serve text only"
+            ) from None
+        if checked is not target:
+            print(
+                f"{selection.model} serves text only: {checked.vision_note}.",
+                flush=True,
+            )
+            target = checked
+    files |= {path: downloaded[name] for path, name in target.files.items()}
+    publish(
+        selection.models_root,
+        selection.link,
+        assembly_record(selection.model, target, repo, draft, installed),
+        files,
+        keep_tower=keep_tower,
+    )
+
+
+def assembly_record(model, target, repo, draft, installed=None):
+    """The record of model's assembly of target, inspected in repo, and the
+    draft repository draft, but for the files it links (publish). A text
+    target records why it serves no images where the Hub's listing of its
+    commit said so: now (paths None: not the Hub cache's), or as installed,
+    the assembly of the same commit it replaces, records it."""
+    record = {
+        "version": 1,
+        "model": model,
+        "family": target.family.name,
+        "target_format": target.format,
+        "vision_format": target.vision_format,
+        "sources": {"target": repo.identity(), "draft": draft.identity()},
+    }
+    if target.vision_note and repo.paths is None:
+        record["vision_unavailable"] = target.vision_note
+    elif (
+        installed
+        and "vision_unavailable" in installed
+        and target.vision_format == "none"
+        and installed["sources"]["target"] == record["sources"]["target"]
+    ):
+        record["vision_unavailable"] = installed["vision_unavailable"]
+    return record
+
+
+def publish(models_root, link, record, files, derive=None, *, keep_tower=False):
+    """Publish the assembly of record and files (assembly path -> source
+    file) at link, a selection link under models_root, and return it, or
+    with keep_tower the assembly link names where that has the commit's
+    tower. A file the assembly it replaces records, unchanged since, is not
+    read again for its digest (assembly.file_record); any other is read
+    before the installation lock is taken, which other installations and
+    starting servers wait for, and its record is taken again under the lock.
+    derive() gives, under the lock, more such files: a derived entry's,
+    which it publishes (assembly.converted)."""
+    models_root.mkdir(parents=True, exist_ok=True)
+    # One record per linked file, however many assembly paths link it.
+    records = _file_records(assembly.recorded(link), set(files.values()))
+    # Everything written under the models root is written under the lock.
+    with models.installation_lock(models_root):
+        # The record of the assembly the link names, which this one replaces.
+        previous = assembly.recorded(link)
+        # A text-only assembly of the commit another start gave its tower
+        # since this one read it replaces nothing (keep_tower).
+        if (
+            keep_tower
+            and previous
+            and previous["vision_format"] != "none"
+            and previous["sources"]["target"] == record["sources"]["target"]
+        ):
+            return link.resolve()
+        # A file changed since its record was taken is read again.
+        records = {
+            path: assembly.file_record(path, entry) for path, entry in records.items()
+        }
+        if record["target_format"] == "gguf":
+            record["metadata"], derived = assembly.derived_metadata(
+                models_root, files, records
+            )
+            files = files | derived
+            records |= _file_records(previous, derived.values())
+        if derived_files := derive and derive():
+            files = files | derived_files
+            records |= _file_records(previous, derived_files.values())
+        record["files"] = {name: records[path] for name, path in sorted(files.items())}
+        # A new installation requires its pins before it is published; its
+        # older pins are retired once it is, in the repositories the
+        # assembly it replaces linked too.
+        pins = [
+            hub.pin(snapshot, repo_id, link)
+            for snapshot, repo_id in assembly.pins(record)
+        ]
+        replaced = [
+            hub.pinned(snapshot, link)
+            for snapshot, _ in (assembly.pins(previous) if previous else ())
+        ]
+        published = assembly.build(models_root, record, files)
+        models.link_selection(link, published)
+        # Published: what follows only frees space; its failures are
+        # warnings. The assembly replaced goes once no server holds it, with
+        # the files of its snapshots the new one does not link, where nothing
+        # says another tool shares them.
+        hub.retire_other_pins(pins, replaced)
+        assembly.collect_garbage(models_root, updating=True)
+    return published
+
+
+def _file_records(previous, paths):
+    """The record of each of paths (assembly.file_record), keeping the
+    digest previous, an assembly's record or None, holds of one unchanged
+    since."""
+    recorded = {}
+    for entry in previous["files"].values() if previous else ():
+        recorded[entry["path"]] = entry
+    return {
+        path: assembly.file_record(path, recorded.get(str(path.absolute())))
+        for path in paths
+    }
+
+
+def _changes(installed, family, draft):
+    """What a start changes in a verified assembly of the target's installed
+    commit: the draft, when draft, as this start resolved it, is another
+    repository or commit, or the GGUF metadata, when this release derives it
+    otherwise."""
+    if family is None:
+        return [f"no supported family is named {installed['family']}"]
+    changes = []
+    recorded = installed["sources"]["draft"]
+    if draft.identity() != recorded:
+        changes.append(
+            f"{draft.name} moved from {recorded['revision'][:12]} to {draft.revision[:12]}"
+            if draft.name == recorded["repo"]
+            else f"its draft is now {_at(draft)}"
+        )
+    if installed["target_format"] == "gguf" and installed[
+        "metadata"
+    ] != assembly.metadata_key(installed["files"]):
+        changes.append("the GGUF metadata adapter changed")
+    return changes
+
+
+def _resolve_draft(family, selection, installed, target):
+    """The draft's repository, --draft-model or else the family's DFlash2
+    release, at its default branch's commit: one Hub request, made only when
+    the Hub answered for the target. Otherwise, or when it cannot be
+    resolved, the installed draft stands in; without one, a commit the Hub
+    cache holds, else it fails with the target's reason and class."""
+    name = selection.draft_model or family.draft_repo
+    recorded = installed and installed["sources"]["draft"]
+    asked = _answered(target)
+    if recorded and not asked:
+        return hub.Repository(recorded["repo"], recorded["revision"], frozenset())
+    commit = recorded["revision"] if recorded and recorded["repo"] == name else None
+    try:
+        return hub.Repository.resolve(
+            name,
+            installation=selection.link,
+            installed=commit,
+            unreachable=None
+            if asked
+            else target.unreachable_reason or "the Hub did not list the target",
+            unreachable_kind=target.unreachable_kind,
+        )
+    except models.ModelError as error:
+        if not recorded:
+            raise
+        return hub.Repository(
+            recorded["repo"],
+            recorded["revision"],
+            frozenset(),
+            unreachable_reason=str(error),
+        )
+
+
+def _draft(target, installed, draft, following=0):
+    """The draft repository and its downloaded files, by assembly path: draft,
+    as this start resolved it, when it is not the installed draft, or else
+    the installed one, which is kept too when draft cannot be fetched
+    (downloaded and checked for the target). following is the bytes of the
+    downloads after it (Repository.download's reserve)."""
+    family = target.family
+    recorded = installed and installed["sources"]["draft"]
+    if draft.identity() != recorded:
+        try:
+            with hub.as_model_errors(f"cannot fetch the {family.name} draft"):
+                return draft, draft_files(draft, target, following)
+        except models.ModelError as error:
+            if not recorded:
+                raise
+            models.warn(
+                f"cannot use the {family.name} draft {_at(draft)}; "
+                f"keeping the installed one: {error}"
+            )
+    repo = assembly.source(installed, "draft")
+    return repo, draft_files(repo, target, following)
+
+
+def _answered(repo):
+    """Whether the Hub answered for repo this start: resolve listed it, and
+    not from the Hub cache in the Hub's stead."""
+    return bool(repo.files) and not repo.unreachable_reason
+
+
+def _at(repo):
+    """repo@commit, or a local directory's path."""
+    return f"{repo.name}@{repo.revision[:12]}" if repo.revision else repo.name
+
+
+def draft_files(repo, target, following=0):
+    """The DFlash2 draft in repo for target's family, downloaded, by assembly
+    path: config.json, the safetensors weights and the mask embedding when
+    shipped (DRAFT_MASK_EMBEDDING), at the repository's root. The weights
+    download only once the engine accepts its configuration with the
+    target's (check_model); following is the bytes of the downloads after
+    them (Repository.download's reserve)."""
+    family = target.family
+    try:
+        if "config.json" not in repo.files:
+            raise models.ModelError("no config.json")
+        weights = _weight_files(repo)
+    except models.ModelError as error:
+        raise models.ModelError(
+            f"{repo.name} does not contain a DFlash2 checkpoint for {family.name}"
+            f" ({error})"
+        ) from error
+    config = repo.file("config.json")
+    try:
+        check_model(
+            target.format,
+            target.vision_format,
+            target.config,
+            gguf_headers=target.gguf_headers,
+            draft=config,
+        )
+    except models.ModelError as error:
+        raise models.ModelError(
+            f"{repo.name}'s draft configuration is incompatible with {family.name}: "
+            f"{error}"
+        ) from error
+    mask = {DRAFT_MASK_EMBEDDING} & set(repo.files)
+    downloaded = repo.download({"config.json", *weights, *mask}, reserve=following)
+    return {"draft/" + name: path for name, path in downloaded.items()}
