@@ -1,5 +1,9 @@
 # Splash · Pika-6 稀疏注意力实验
 
+**[正式 PR #1368](https://github.com/incoai/splash/pull/1368) · [师兄和 Agent 从这里开始](HANDOFF.md) · [H200 接入](H200_REFERENCE.md) · [算法配置](configs/pika6-h200.json)**
+
+克隆本库后运行 `python3 -B tools/verify_handoff.py` 可离线核验样片、日志和配对配置。[正式 PR](PR.md) 基于上游 H3 混合精度分支，Metal 数值测试需 Apple10+ GPU。本库的 `splash/` 和下列成绩对应 12 月 14 日的 M4 实验版。
+
 **M4 上的一组 480p 文生视频对照中，方案 B 将服务端任务时间从 40 分 00 秒降到 34 分 43 秒，节省 317.5 秒（13.2%）。** 去噪阶段省了 318.0 秒，两次 VAE 核心解码只差 2.1 秒。下一步在同一台 M5 上检验 768p 的速度、画面和声音。
 
 [一页汇报 PDF](experiments/2026-12-14-m4-480p/report.pdf) · [完整实验记录](experiments/2026-12-14-m4-480p/README.md) · [M5 实验方案](M5-768p.md) · [方案 B 代码差异](https://github.com/Qiqi723/splash-pika6-sparse/commit/f1f29df559abea14bbdfb8ea3ebeb55ed5052ef6)
@@ -25,7 +29,7 @@ Pika-6 只做六步去噪。前两步、每步开头的两个 DiT block 和 QKFI
 
 ## 不用模型即可复查结果
 
-从仓库根目录运行。第一条命令用 Python 3.12–3.14 标准库校验两段 MP4 的 SHA-256、请求、模型清单、构建、实际路由、帧数、电源采样和分阶段时间。视频指标还需要 FFmpeg、ffprobe、NumPy 和 Pillow。
+从仓库根目录运行。第一条命令用 Python 3.9+ 标准库校验两段 MP4 的 SHA-256、请求、模型清单和构建指纹、实际路由、帧数、电源采样和分阶段时间。视频指标还需要 FFmpeg、ffprobe、NumPy 和 Pillow，建议为此使用 Python 3.12–3.14。
 
 ```sh
 python3 tools/check_pair.py
@@ -34,9 +38,9 @@ python3 -m venv .venv
 .venv/bin/python tools/eval_pika_sparse.py experiments/2026-12-14-m4-480p/Dense.mp4 experiments/2026-12-14-m4-480p/B.mp4
 ```
 
-## 在 Apple Silicon 上复跑
+## 在 Apple Silicon 上复跑历史 M4 实验
 
-建议用 Git 克隆到无空格的路径，便于 Make 处理。ZIP 导出沿用上游规则，可能缺少测试文件。使用完整 Xcode 和 Metal Toolchain，Python 3.12–3.14。详见 [Splash 构建文档](splash/docs/README.md) 和 [视频接口](splash/docs/video.md)。下列命令均从本仓库根目录开始。
+建议用 Git 克隆到无空格的路径，便于 Make 处理。使用完整 Xcode 和 Metal Toolchain，Python 3.12–3.14。详见 [Splash 构建文档](splash/docs/README.md) 和 [视频接口](splash/docs/video.md)。下列命令均从本仓库根目录开始。
 
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer

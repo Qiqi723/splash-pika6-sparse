@@ -14,12 +14,12 @@ import hashlib
 
 PROJECT = Path(__file__).resolve().parents[1]
 ROOT = PROJECT / "splash"
-sys.path.insert(0, str(ROOT))
-from install import launcher
 
 REFERENCE = json.loads((PROJECT / "experiments/2026-12-14-m4-480p/B.json").read_text())
 MODEL = REFERENCE["model"]
 SPARSE = REFERENCE["config"]
+if not isinstance(SPARSE, str) or not SPARSE.strip():
+    raise ValueError("Missing sparse policy in the reference B.json")
 SCENES = {
     "dog": (REFERENCE["request"]["seed"], REFERENCE["request"]["prompt"]),
     "crossing": ("401", "A medium wide shot of two people standing in a hallway: a woman in a "
@@ -74,13 +74,25 @@ def stderr_log(path):
         os.close(saved)
 
 
-def run_clip(label, output, weights, request):
-    os.environ.pop("SPLASH_VIDEO_PROFILE_OPS",None)
-    os.environ.pop("SPLASH_PIKA_SPARSE",None)
-    if label == "B":
-        os.environ["SPLASH_PIKA_SPARSE"]=SPARSE
-    elif label != "Dense":
-        raise ValueError("unknown label")
+@contextlib.contextmanager
+def clip_environment(label):
+    # The server inherits os.environ. Neither an old recipe nor a previous clip
+    # should enable profiling or change the Dense control.
+    keys = ("SPLASH_VIDEO_PROFILE_OPS", "SPLASH_PIKA_SPARSE")
+    saved = {key: os.environ.pop(key) for key in keys if key in os.environ}
+    try:
+        if label == "B":
+            os.environ["SPLASH_PIKA_SPARSE"] = SPARSE
+        elif label != "Dense":
+            raise ValueError("unknown label")
+        yield
+    finally:
+        for key in keys:
+            os.environ.pop(key, None)
+        os.environ.update(saved)
+
+
+def run_clip(launcher, label, output, weights, request):
     result=output / (label+".json")
     movie=output / (label+".mp4")
     if movie.exists() or result.exists():
@@ -132,10 +144,15 @@ def main():
     args = ap.parse_args()
     if len(set(args.modes)) != len(args.modes):
         ap.error("Use a new output directory for each repetition.")
+    encoder = os.environ.get("SPLASH_H3_ENCODER", "8bit")
+    if encoder not in ("4bit", "8bit"):
+        ap.error("SPLASH_H3_ENCODER must be 4bit or 8bit (default). BF16 is not supported here.")
+    expected = 4 if encoder == "4bit" else 8
     seed, prompt = SCENES[args.scene]
     request = dict(REFERENCE["request"], size=args.size, seed=seed, prompt=prompt)
     if args.dry_run:
-        print(json.dumps({"model": MODEL, "request": request,
+        print(json.dumps({"model": MODEL, "request": request, "encoder_bits": expected,
+                          "profile_ops": False,
                           "modes": {k: SPARSE if k == "B" else "dense" for k in args.modes}},
                          indent=2))
         return
@@ -144,20 +161,28 @@ def main():
                  weights / "model.json", weights / "encoder/config.json"):
         if not item.is_file():
             ap.error(f"Missing {item}. Follow the setup in README.md.")
-    bits = json.loads((weights / "encoder/config.json").read_bytes())["quantization"]["bits"]
-    expected = 4 if os.environ.get("SPLASH_H3_ENCODER") == "4bit" else 8
+    try:
+        bits = json.loads((weights / "encoder/config.json").read_bytes())["quantization"]["bits"]
+    except (KeyError, TypeError, ValueError) as exc:
+        ap.error(f"Cannot read quantization.bits from {weights / 'encoder/config.json'}: {exc}")
     if bits != expected:
         ap.error(f"Model uses {bits} bits but recipe expects {expected}. Check SPLASH_H3_ENCODER.")
     output = args.out.expanduser().resolve()
     if any((output / (mode + suffix)).exists() for mode in args.modes
            for suffix in (".mp4", ".mp4.part", ".json", ".log", "-power.jsonl")):
         ap.error("Output already exists. Choose a fresh directory.")
+    # The offline preview also works on the system Python, without Splash installed.
+    if not (3, 12) <= sys.version_info[:2] <= (3, 14):
+        ap.error("For generation use splash/.venv/bin/python (Python 3.12–3.14).")
+    sys.path.insert(0, str(ROOT))
+    from install import launcher
+
     output.mkdir(parents=True, exist_ok=True)
     for i, mode in enumerate(args.modes):
         if i:
             time.sleep(180)
-        with stderr_log(output / (mode + ".log")):
-            run_clip(mode, output, weights, request)
+        with clip_environment(mode), stderr_log(output / (mode + ".log")):
+            run_clip(launcher, mode, output, weights, request)
 
 
 if __name__ == "__main__":
